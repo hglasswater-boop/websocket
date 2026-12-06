@@ -373,6 +373,135 @@ func TestHandshakeInvalid(t *testing.T) {
 		})
 	}
 }
+func closeBytes(code uint16, reason string) []byte {
+	return append(binary.BigEndian.AppendUint16(nil, code), reason...)
+}
+
+// TestWireCloseCodes holds the ranges that may appear on the wire. The expected
+// values are what wsproto 1.3.2 answered on the app host's CPython 3.11.9 when
+// the same frames were fed to it: the codes under 1000, the unassigned reserved
+// ones, and everything above 4999 came back as 1002, while 3000 and 4999 were
+// delivered untouched. A refused code is answered with our own close, an accepted
+// one is echoed, so comparing the frame we wrote against want covers both paths.
+func TestWireCloseCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code uint16
+		want CloseCode
+	}{
+		{"undefined", 0, 1002},
+		{"below the defined range", 999, 1002},
+		{"unassigned reserved", 1004, 1002},
+		{"reserved for future", 1016, 1002},
+		{"reserved for extensions", 2000, 1002},
+		{"past the application range", 5000, 1002},
+		{"application range low", 3000, 3000},
+		{"application range high", 4999, 4999},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, b, ctx := pair(t, true)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				b.Write(masked(0x88, closeBytes(tc.code, "")))
+				v := make([]byte, 4)
+				if _, e := io.ReadFull(b, v); e != nil {
+					t.Errorf("no close written: %v", e)
+					return
+				}
+				got := CloseCode(binary.BigEndian.Uint16(v[2:]))
+				if v[0] != 0x88 || v[1] != 2 || got != tc.want {
+					t.Errorf("wrote %x, want close %d", v, tc.want)
+				}
+			}()
+			_, _, e := c.ReadMessage(ctx)
+			var ce *CloseError
+			if !errors.As(e, &ce) || ce.Code != tc.want {
+				t.Fatalf("%v, want %d", e, tc.want)
+			}
+			<-done
+		})
+	}
+}
+
+// TestPartialUTF8Prefixes is the other half of that measurement: feeding one
+// unfinished text frame to wsproto told us which truncated tails it keeps
+// buffering and which it rejects on the spot. Everything here agrees with the
+// reference except "surrogate prefix", where we stop at two bytes instead of
+// three - see validateTextPrefix for why that cannot change the outcome.
+func TestPartialUTF8Prefixes(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		bytes []byte
+		ok    bool
+	}{
+		{"lead of a three byte rune", []byte{0xe2}, true},
+		{"three byte rune prefix", []byte{0xe1, 0x80}, true},
+		{"four byte rune prefix", []byte{0xf0, 0x90}, true},
+		{"surrogate prefix", []byte{0xed, 0xa0}, false},
+		{"bad continuation after lead", []byte{0xe2, 0x41}, false},
+		{"invalid start byte", []byte{0xff}, false},
+		{"overlong prefix", []byte{0xe0, 0x80}, false},
+		{"prefix above the maximum", []byte{0xf4, 0x90}, false},
+		{"forbidden lead", []byte{0xc0}, false},
+		{"forbidden lead with tail", []byte{0xc1, 0x80}, false},
+		{"lead past four bytes", []byte{0xf5}, false},
+		{"continuation without a lead", []byte{0x80}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := validateTextPrefix(tc.bytes, false); ok != tc.ok {
+				t.Errorf("%x accepted=%v, want %v", tc.bytes, ok, tc.ok)
+			}
+		})
+	}
+}
+
+// TestWriteControlFrames covers the calls that answer a ping by hand and keeps
+// control payloads within the size the protocol gives them.
+func TestWriteControlFrames(t *testing.T) {
+	c, b, ctx := pair(t, false)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, want := range [][]byte{{0x89, 2, 'p', '!'}, {0x8a, 2, 'q', '?'}} {
+			v := make([]byte, 4)
+			if _, e := io.ReadFull(b, v); e != nil || !bytes.Equal(v, want) {
+				t.Errorf("control frame %x (%v), want %x", v, e, want)
+				return
+			}
+		}
+	}()
+	if e := c.WritePing(ctx, []byte("p!")); e != nil {
+		t.Fatal(e)
+	}
+	if e := c.WritePong(ctx, []byte("q?")); e != nil {
+		t.Fatal(e)
+	}
+	if e := c.WritePing(ctx, bytes.Repeat([]byte{'x'}, 126)); !strings.Contains(e.Error(), "control payload") {
+		t.Fatalf("oversized ping: %v", e)
+	}
+	if e := c.WriteMessage(ctx, PingReceived, []byte("no")); e == nil {
+		t.Fatal("a received frame type must not name something to send")
+	}
+	<-done
+}
+
+// TestControlAfterClose states that once this side has begun closing there is no
+// point sending control frames any more.
+func TestControlAfterClose(t *testing.T) {
+	c, b, ctx := pair(t, true)
+	go func() {
+		v := make([]byte, 4)
+		_, _ = io.ReadFull(b, v)
+		b.Write(masked(0x88, closeBytes(1000, "")))
+	}()
+	if e := c.Close(ctx, 1000, ""); e != nil {
+		t.Fatal(e)
+	}
+	if e := c.WritePong(ctx, []byte("late")); e == nil {
+		t.Fatal("writing after closing must fail")
+	}
+}
 func TestFragmentLimit(t *testing.T) {
 	c, b, ctx := pair(t, true)
 	c.opts.MaxMessageBytes = 4

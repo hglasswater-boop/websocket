@@ -34,7 +34,10 @@ func DefaultOptions() Options {
 	return Options{MaxMessageBytes: DefaultMaxMessageBytes, RespondToPing: true}
 }
 
-// MessageType identifies a complete message or a manually handled control frame.
+// MessageType names what ReadMessage handed back: a complete data message, or,
+// with Options.RespondToPing off, a control frame that arrived. It is not a set
+// of things to send - use WritePing and WritePong for those, because a name
+// ending in "Received" describes what came in, not what goes out.
 type MessageType int
 
 const (
@@ -183,12 +186,9 @@ func (c *Conn) write(ctx context.Context, op byte, p []byte) error {
 	return nil
 }
 
-// WriteMessage sends one complete message. PingReceived and PongReceived may
-// also be used to send control frames when manual control handling is needed.
+// WriteMessage sends one complete text or binary message. Control frames have
+// their own calls: WritePing and WritePong.
 func (c *Conn) WriteMessage(ctx context.Context, mt MessageType, data []byte) error {
-	if c.closing.Load() || c.closed() {
-		return net.ErrClosed
-	}
 	var op byte
 	switch mt {
 	case Text:
@@ -198,17 +198,33 @@ func (c *Conn) WriteMessage(ctx context.Context, mt MessageType, data []byte) er
 		}
 	case Binary:
 		op = 2
-	case PingReceived:
-		op = 9
-	case PongReceived:
-		op = 10
 	default:
-		return errors.New("websocket: invalid message type")
-	}
-	if op >= 8 && len(data) > 125 {
-		return errors.New("websocket: control payload too large")
+		return errors.New("websocket: not a message type to send")
 	}
 	return c.write(ctx, op, data)
+}
+
+// WritePing sends a ping frame. The peer answers with a pong, which ReadMessage
+// reports as PongReceived when Options.RespondToPing is off; nothing here waits
+// for that answer.
+func (c *Conn) WritePing(ctx context.Context, payload []byte) error {
+	return c.writeControl(ctx, 9, payload)
+}
+
+// WritePong answers a ping the application was handed. It is the manual half of
+// Options.RespondToPing and has the same 125-byte payload limit.
+func (c *Conn) WritePong(ctx context.Context, payload []byte) error {
+	return c.writeControl(ctx, 10, payload)
+}
+
+// writeControl keeps control frames within the size RFC 6455 allows them. Once
+// this side has begun closing there is nobody left to read an answer, so the
+// ordinary write path refuses then too.
+func (c *Conn) writeControl(ctx context.Context, op byte, payload []byte) error {
+	if len(payload) > 125 {
+		return errors.New("websocket: control payload too large")
+	}
+	return c.write(ctx, op, payload)
 }
 func validClose(code CloseCode) bool {
 	switch code {
@@ -266,8 +282,16 @@ func (c *Conn) peerClose(ctx context.Context, p []byte) error {
 	return ce
 }
 
-// validateTextPrefix returns the number of complete valid bytes. An incomplete
-// final rune is allowed only when more fragments are expected.
+// validateTextPrefix reports how much of p is settled and whether anything in it
+// is already known to be malformed. A complete-but-invalid sequence is refused on
+// the spot; a tail that stops in the middle of one is accepted only while
+// fragments are still expected, and the whole message is checked again at FIN.
+//
+// One place is stricter than the reference interpreter on purpose: it refuses the
+// two-byte prefix ED A0 now, where Python waits for the third byte. Nothing can
+// follow ED A0 and form a valid rune - those code points are surrogates, excluded
+// from UTF-8 - so this only moves the close earlier, never changes which streams
+// are accepted.
 func validateTextPrefix(p []byte, final bool) (int, bool) {
 	if final {
 		return len(p), utf8.Valid(p)
@@ -402,6 +426,10 @@ func (c *Conn) Close(ctx context.Context, code CloseCode, reason string) error {
 		return e
 	}
 	defer unlock(c.rg)
+	// Anything that is not a close frame is dropped here. This side has already
+	// begun closing, so a pong would reach a peer that is on its way out, and no
+	// message can be handed to the application - whoever calls Close is not the
+	// reader. A close with an unusable code is refused just as ReadMessage would.
 	for {
 		f, e := c.next(ctx)
 		if e != nil {
