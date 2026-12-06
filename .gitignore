@@ -1,0 +1,4 @@
+# Cross-compiled test binaries (built for the Linux gate host) and build output.
+/bin/
+/dist/
+*.test
